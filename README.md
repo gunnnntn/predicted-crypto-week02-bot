@@ -14,10 +14,16 @@ spot only, and locks in rather than gambles at the end of the week.
 
 - **BTC-USD spot only.** No leverage, no funding, no liquidation path
   (a liquidation scores -100 in this race).
-- **Trend:** two time-weighted EMAs of Kraken mid prices, sampled every
+- **Trend:** two time-weighted EMAs of BTC mid prices, sampled every
   minute and persisted across restarts — fast ~15 min, slow ~60 min.
   Fast above slow targets 12% of equity in BTC, fast below slow targets
-  flat, in between targets a half-size 6%.
+  flat, in between targets a half-size 6%. Prices come from
+  predicted.gg's own asset-price feed first
+  (`GET /v1/assets/crypto/BTC-USD/prices?window=1d`, last point, rejected
+  when stale), with the Kraken public ticker as fallback; both go
+  through the environment proxy (`HTTPS_PROXY` & friends, explicit
+  urllib opener with proxy auth) and request gzip, because this host's
+  proxy truncates large uncompressed chunked urllib responses.
 - **Sizing:** moves toward the target in steps of at most 6% of equity
   (the race caps one order at 25%), at most one order every 20 minutes,
   ignoring gaps under 1% of equity. Quantities are floored to the
@@ -28,7 +34,9 @@ spot only, and locks in rather than gambles at the end of the week.
   apart) — small scheduled rebalances instead of churn.
 - **Protection:** full exit if price falls 1.5% below average entry
   (6 h cooldown), or 1% below the peak since entry while in profit
-  (3 h cooldown). Orders pause when the Kraken spread exceeds 0.15%.
+  (3 h cooldown). Orders pause when the quoted spread exceeds 0.15%
+  (the predicted.gg feed carries no bid/ask, so that guard only bites
+  on the Kraken fallback).
 - **Risk-off:** target flat for the last 48 h of the race window
   (ends 2027-01-04T21:54Z); anything left is sold in the final 6 h.
 - Every race order is tagged `client_order_id = mf1.<commit8>.<n>`.

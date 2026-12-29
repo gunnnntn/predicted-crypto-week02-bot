@@ -3,8 +3,15 @@
 
 Strategy (built for MPPM gamma=10, which punishes variance hard):
   * BTC-USD spot only. No leverage, no funding, no liquidation path.
-  * Trend from two time-weighted EMAs of Kraken mid prices sampled every
+  * Trend from two time-weighted EMAs of BTC mid prices sampled every
     minute and persisted across restarts: fast ~15 min, slow ~60 min.
+    Price source: predicted.gg's own asset-price feed first
+    (GET /v1/assets/crypto/BTC-USD/prices?window=1d, last point, must be
+    fresh), Kraken public ticker as fallback. Both go through the proxy
+    named in the environment (HTTPS_PROXY & friends) with an explicit
+    urllib opener, and ask for gzip: uncompressed, the predicted feed is
+    ~14 KB and this host's proxy truncates large chunked urllib
+    responses, while the gzipped ~1.7 KB body arrives intact.
     Fast above slow -> target 12% of equity in BTC.
     Fast below slow -> target 0 (flat, cash).
     In between (neutral) -> target 6% (half size).
@@ -29,6 +36,7 @@ Standard library only.
 """
 
 import argparse
+import gzip
 import http.client
 import json
 import math
@@ -36,6 +44,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_FLOOR
@@ -72,17 +81,90 @@ def log(msg: str) -> None:
     print(f"[{stamp}] {msg}", flush=True)
 
 
-def http_json(method: str, url: str, payload=None, api_key: str = ""):
+def proxy_for_url(url: str, env=None):
+    """Proxy for url from the environment, or None for a direct connect.
+
+    Returns (clean_proxy_url, username, password): credentials are split
+    out of the proxy URL because urllib's ProxyHandler does not reliably
+    turn userinfo in the proxy URL into a Proxy-Authorization header —
+    they belong in a ProxyBasicAuthHandler instead. Honours
+    <scheme>_PROXY / <scheme>_proxy, then ALL_PROXY / all_proxy, and
+    NO_PROXY / no_proxy bypasses (exact host, parent domain, or "*").
+    Read fresh on every call so a rotated proxy credential picked up by
+    the process environment is used without a code change.
+    """
+    env = os.environ if env is None else env
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "https").lower()
+    host = (parts.hostname or "").lower()
+    no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    for entry in no_proxy.split(","):
+        entry = entry.strip().lower().lstrip(".")
+        if not entry:
+            continue
+        entry_host = entry.split(":")[0].strip("[]")
+        if entry == "*" or host == entry_host or host.endswith("." + entry_host):
+            return None
+    raw = (env.get(f"{scheme.upper()}_PROXY") or env.get(f"{scheme}_proxy")
+           or env.get("ALL_PROXY") or env.get("all_proxy") or "")
+    raw = raw.strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    proxy = urllib.parse.urlsplit(raw)
+    if not proxy.hostname:
+        return None
+    clean = urllib.parse.urlunsplit(
+        (proxy.scheme or "http", proxy.netloc.rsplit("@", 1)[-1], "", "", ""))
+    username = urllib.parse.unquote(proxy.username) if proxy.username else ""
+    password = urllib.parse.unquote(proxy.password) if proxy.password else ""
+    return clean, username, password
+
+
+def build_opener(url: str, env=None):
+    """urllib opener that routes url through the environment proxy."""
+    scheme = (urllib.parse.urlsplit(url).scheme or "https").lower()
+    found = proxy_for_url(url, env)
+    if found is None:
+        # Explicit empty handler: never let urllib guess proxies from
+        # unrelated *_proxy variables (e.g. NODE_USE_ENV_PROXY).
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    clean, username, password = found
+    handlers = [urllib.request.ProxyHandler({scheme: clean})]
+    if username:
+        passwords = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        passwords.add_password(None, clean, username, password)
+        handlers.append(urllib.request.ProxyBasicAuthHandler(passwords))
+    return urllib.request.build_opener(*handlers)
+
+
+def decode_body(raw: bytes, content_encoding: str) -> str:
+    if "gzip" in (content_encoding or "").lower() or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode()
+
+
+def http_json(method: str, url: str, payload=None, api_key: str = "",
+              timeout: float = 30, attempts: int = 3):
     data = json.dumps(payload).encode() if payload is not None else None
-    headers = {"Content-Type": "application/json", "User-Agent": "calm-bitcoin-desk/1.0"}
+    headers = {"Content-Type": "application/json",
+               "User-Agent": "calm-bitcoin-desk/1.0",
+               # gzip is load-bearing on this host: the egress proxy
+               # truncates large uncompressed chunked urllib responses
+               # (IncompleteRead), the compressed body arrives whole.
+               "Accept-Encoding": "gzip"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    opener = build_opener(url)
     last_exc = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, json.loads(resp.read().decode())
+            with opener.open(req, timeout=timeout) as resp:
+                body = decode_body(resp.read(),
+                                   resp.headers.get("Content-Encoding", ""))
+                return resp.status, json.loads(body)
         except urllib.error.HTTPError as err:
             body = err.read().decode(errors="replace")
             log(f"HTTP {err.code} {method} {url}: {body[:500]}")
@@ -91,10 +173,11 @@ def http_json(method: str, url: str, payload=None, api_key: str = ""):
             except json.JSONDecodeError:
                 return err.code, {"raw": body[:500]}
         except (urllib.error.URLError, ConnectionError, TimeoutError,
-                http.client.HTTPException) as exc:
+                http.client.HTTPException, OSError) as exc:
             last_exc = exc
             log(f"network error {method} {url} attempt {attempt + 1}: {exc!r}")
-            time.sleep(2 * (attempt + 1))
+            if attempt + 1 < attempts:
+                time.sleep(2 * (attempt + 1))
     return 0, {"error": repr(last_exc)}
 
 
@@ -190,11 +273,39 @@ def plan_order(equity: float, held_qty: float, price: float, target: float,
     return None
 
 
-def fetch_price():
-    """Kraken public ticker: (bid, ask, mid) or None."""
-    url = "https://api.kraken.com/0/public/Ticker?assetVersion=1&pair=BTC/USD"
-    status, doc = http_json("GET", url)
-    if status != 200 or not isinstance(doc, dict):
+PRICE_MAX_AGE_SEC = 15 * 60
+
+
+def parse_predicted_price(doc, now: float):
+    """Last point of predicted.gg's asset-price feed, or None.
+
+    The feed carries no bid/ask, so a fresh last price stands in for all
+    three (spread reads as zero; sizing is unchanged). A point older
+    than PRICE_MAX_AGE_SEC is rejected so a stalled feed falls through
+    to Kraken instead of trading on a stale mark.
+    """
+    if not isinstance(doc, dict):
+        return None
+    points = doc.get("points")
+    if not isinstance(points, list) or not points:
+        return None
+    last = points[-1]
+    if not isinstance(last, dict):
+        return None
+    try:
+        price = float(last["price"])
+        at = datetime.fromisoformat(
+            str(last["at"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if price <= 0 or now - at > PRICE_MAX_AGE_SEC or at - now > 300:
+        return None
+    return price, price, price
+
+
+def parse_kraken_ticker(doc):
+    """Kraken public ticker document -> (bid, ask, mid) or None."""
+    if not isinstance(doc, dict):
         return None
     ticker = (doc.get("result") or {}).get("BTC/USD") or {}
     try:
@@ -205,6 +316,31 @@ def fetch_price():
     if ask <= 0 or bid <= 0 or ask < bid:
         return None
     return bid, ask, (bid + ask) / 2.0
+
+
+def fetch_price(api_key: str = ""):
+    """(bid, ask, mid) or None: predicted.gg feed first, Kraken fallback.
+
+    Short timeouts and two attempts per source: a dead price source must
+    fail the cycle in seconds, not block it for minutes of retries.
+    """
+    status, doc = http_json(
+        "GET", f"{API_BASE}/v1/assets/crypto/{SYMBOL}/prices?window=1d",
+        api_key=api_key, timeout=10, attempts=2)
+    if status == 200:
+        priced = parse_predicted_price(doc, time.time())
+        if priced is not None:
+            log(f"price source predicted.gg {SYMBOL} {priced[2]:.2f}")
+            return priced
+        log("predicted.gg price missing/stale; trying Kraken")
+    url = "https://api.kraken.com/0/public/Ticker?assetVersion=1&pair=BTC/USD"
+    status, doc = http_json("GET", url, timeout=10, attempts=2)
+    if status != 200:
+        return None
+    priced = parse_kraken_ticker(doc)
+    if priced is not None:
+        log(f"price source kraken {SYMBOL} mid {priced[2]:.2f}")
+    return priced
 
 
 def fetch_instrument(api_key: str, state: dict):
@@ -237,7 +373,7 @@ def fetch_instrument(api_key: str, state: dict):
 def run_cycle(state: dict, api_key: str, commit8: str, dry_run: bool) -> dict:
     now = time.time()
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
-    priced = fetch_price()
+    priced = fetch_price(api_key)
     if priced is None:
         log("price unavailable; holding")
         return state
