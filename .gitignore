@@ -1,0 +1,11 @@
+# Credentials and runtime state never enter the repo
+*.key
+*.pem
+*keypair*.json
+credentials*.json
+.env
+state*.json
+*.log
+*.pid
+__pycache__/
+output/
