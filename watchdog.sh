@@ -15,7 +15,11 @@ alive() {
 
 case "${1:-start}" in
   stop)
-    if alive; then kill "$(cat "$PIDFILE")"; echo "stopped"; else echo "not running"; fi
+    if alive; then
+      pkill -P "$(cat "$PIDFILE")" 2>/dev/null
+      kill "$(cat "$PIDFILE")" 2>/dev/null
+      echo "stopped"
+    else echo "not running"; fi
     ;;
   status)
     if alive; then echo "running pid $(cat "$PIDFILE")"; else echo "not running"; fi

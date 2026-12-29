@@ -264,8 +264,8 @@ def run_cycle(state: dict, api_key: str, commit8: str, dry_run: bool) -> dict:
         for item in positions.get("items", []):
             if item.get("symbol") == SYMBOL:
                 held_qty = float(item.get("qty") or 0)
-                for field in ("avg_entry_price", "average_entry_price",
-                              "avg_price", "entry_price"):
+                for field in ("avg_cost", "avg_entry_price",
+                              "average_entry_price", "avg_price", "entry_price"):
                     if item.get(field):
                         avg_entry = float(item[field])
                         break
@@ -352,6 +352,20 @@ def run_cycle(state: dict, api_key: str, commit8: str, dry_run: bool) -> dict:
         state["last_floor_ts"] = now
     order = resp.get("order", resp) if isinstance(resp, dict) else {}
     filled = float(order.get("filled_qty") or 0) if isinstance(order, dict) else 0
+    # Market fills settle asynchronously (202 accepted, then filled), so
+    # poll the order list briefly to count the fill honestly.
+    for _ in range(6):
+        if filled > 0:
+            break
+        time.sleep(3)
+        ostatus, olist = http_json("GET", f"{API_BASE}/v1/orders?limit=5",
+                                   api_key=api_key)
+        if ostatus == 200 and isinstance(olist, dict):
+            for item in olist.get("items", []):
+                if item.get("client_order_id") == client_order_id:
+                    filled = float(item.get("filled_qty") or 0)
+                    order = item
+                    break
     log(f"order {client_order_id} {side} {qty_text(qty)} BTC status {status} "
         f"order_status {order.get('status') if isinstance(order, dict) else '?'} "
         f"filled_qty {filled} — {reason}")
